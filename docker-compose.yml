@@ -1,0 +1,184 @@
+services:
+  postgres:
+    image: postgres:18.7-alpine
+    # Two copies of every service, and one more of each during a rollout: the
+    # chart keeps their pools inside this, with some to spare for us.
+    command: ["postgres", "-c", "max_connections=200"]
+    environment:
+      POSTGRES_USER: pulse
+      POSTGRES_PASSWORD: pulse
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./deploy/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - ./deploy/postgres/keys.sql:/docker-entrypoint-initdb.d/keys.sql:ro
+      - ./deploy/postgres/pruners.sql:/docker-entrypoint-initdb.d/pruners.sql:ro
+      - ./deploy/postgres/admin.sql:/docker-entrypoint-initdb.d/admin.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "localhost", "-U", "pulse", "-d", "identity"]
+      interval: 2s
+      retries: 15
+
+  # Counters that every copy of a service shares. Nothing in it is worth keeping,
+  # so it writes nothing to disk.
+  redis:
+    image: redis:8.12.0-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      retries: 15
+
+  # A mail server that delivers nothing: every message waits in an inbox on port 8025.
+  mailpit:
+    image: axllent/mailpit:v1.34.1
+    ports:
+      - "1025:1025"
+      - "8025:8025"
+
+  # A customer's identity provider, played by Dex. Its login page is on port 5556.
+  dex:
+    image: dexidp/dex:v2.46.1
+    command: ["dex", "serve", "/etc/dex/config.yaml"]
+    ports:
+      - "5556:5556"
+    volumes:
+      - ./deploy/dex/config.yaml:/etc/dex/config.yaml:ro
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:5556/dex/healthz"]
+      interval: 2s
+      retries: 15
+
+  # Where our services tell each other what happened. JetStream keeps every
+  # message on disk, and port 8222 is the server's own status page.
+  nats:
+    image: nats:2.15.3-alpine
+    command: ["-c", "/etc/nats/nats.conf"]
+    ports:
+      - "4222:4222"
+      - "8222:8222"
+    volumes:
+      - ./deploy/nats/nats.conf:/etc/nats/nats.conf:ro
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8222/healthz"]
+      interval: 2s
+      retries: 15
+
+  # Temporal's development server: workflows, their histories and their
+  # timers, kept in memory. Port 7233 is for services, and 8233 is its web UI.
+  temporal:
+    image: temporalio/temporal:1.10.1
+    command: ["server", "start-dev", "--ip", "0.0.0.0", "--ui-ip", "0.0.0.0"]
+    ports:
+      - "7233:7233"
+      - "8233:8233"
+    healthcheck:
+      test: ["CMD", "temporal", "operator", "cluster", "health"]
+      interval: 2s
+      retries: 15
+
+  # Stripe's own mock of its API, for checking that our calls have the right
+  # shape. It keeps nothing and sends no webhooks, and it takes any test key.
+  stripe-mock:
+    image: stripe/stripe-mock:v0.206.0
+    ports:
+      - "12111:12111"
+
+  # Where usage is counted: a column store, built for adding up billions of
+  # small facts. 8123 is its HTTP port, and 9000 the one our Go client speaks.
+  clickhouse:
+    image: clickhouse/clickhouse-server:26.11-alpine
+    hostname: clickhouse
+    environment:
+      CLICKHOUSE_DB: pulse
+      CLICKHOUSE_USER: pulse
+      CLICKHOUSE_PASSWORD: pulse
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
+    ports:
+      - "8123:8123"
+      - "9000:9000"
+    volumes:
+      - ./deploy/clickhouse/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - ./deploy/clickhouse/analytics.sql:/docker-entrypoint-initdb.d/analytics.sql:ro
+      - ./deploy/clickhouse/grafana.sql:/docker-entrypoint-initdb.d/grafana.sql:ro
+    ulimits:
+      nofile: 262144
+    # This laptop has 16 GB. ClickHouse reads the limit and keeps under it.
+    mem_limit: 2g
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8123/ping"]
+      interval: 2s
+      retries: 15
+  grafana:
+    # Grafana with the ClickHouse plugin baked in, built once from a pinned
+    # version: a dashboard that needs the internet to start is down when the
+    # internet is.
+    build: ./deploy/grafana
+    image: pulse/grafana:13.2.6-clickhouse-4.23.5
+    environment:
+      # On a laptop anyone may look and change things. In production it sits
+      # behind the staff login, like everything else staff use.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Editor
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/metrics.json
+      # And it never calls home: no update checks, no news, nothing installed.
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+      GF_SECURITY_DISABLE_GRAVATAR: "true"
+      # Alerts go out by email: to Mailpit, on a laptop.
+      GF_SMTP_ENABLED: "true"
+      GF_SMTP_HOST: mailpit:1025
+      GF_SMTP_FROM_ADDRESS: alerts@pulse.test
+      GF_SMTP_FROM_NAME: Pulse alerts
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      - clickhouse
+      - lgtm
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3000/api/health"]
+      interval: 2s
+      retries: 30
+
+  # Where every service sends its traces, metrics and logs: an OpenTelemetry
+  # collector on 4317 and 4318, and behind it Tempo for traces, Loki for logs
+  # and Prometheus for metrics, in one image made for development. The image
+  # has a Grafana of its own, which we never start: ours shows all three.
+  lgtm:
+    image: grafana/otel-lgtm:0.41.2
+    working_dir: /otel-lgtm
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - ./run-otelcol.sh & ./run-tempo.sh & ./run-loki.sh & ./run-prometheus.sh & wait -n
+    ports:
+      - "4317:4317"
+      - "4318:4318"
+      - "3200:3200" # Tempo
+      - "3100:3100" # Loki
+      - "9090:9090" # Prometheus
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf localhost:13133/ready && curl -sf localhost:3200/ready && curl -sf localhost:3100/ready && curl -sf localhost:9090/-/ready"]
+      interval: 2s
+      retries: 90
+  # The load test, from its image, against the services on this host. It's
+  # under a profile, so make up never starts it: docker compose run k6 does.
+  k6:
+    image: grafana/k6:2.4.0
+    profiles: [load]
+    working_dir: /load
+    volumes:
+      - ./load:/load:ro
+      - ./tmp:/data:ro
+    environment:
+      K6_NO_USAGE_REPORT: "true"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
